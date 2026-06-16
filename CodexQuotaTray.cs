@@ -59,23 +59,42 @@ namespace CodexQuotaTray
     {
         private readonly NotifyIcon _notifyIcon;
         private readonly QuotaWindow _window;
+        private readonly TaskbarBandWindow _bandWindow;
         private readonly System.Windows.Forms.Timer _timer;
         private readonly object _refreshLock = new object();
         private readonly CodexRpcClient _client;
+        private readonly TaskbarProgressManager _taskbar;
         private bool _refreshing;
         private bool _disposed;
 
         public QuotaAppContext()
         {
             _window = new QuotaWindow();
+            _bandWindow = new TaskbarBandWindow();
             _window.ManualRefreshRequested += delegate { RefreshSoon(); };
-            _window.HideRequested += delegate { _window.Hide(); };
+            _window.HideRequested += delegate { _window.MinimizeToTaskbar(); };
+            _bandWindow.ShowMainRequested += delegate { _window.ShowNearTray(); };
+            _bandWindow.ManualRefreshRequested += delegate { RefreshSoon(); };
+            _taskbar = new TaskbarProgressManager();
 
             ContextMenuStrip menu = new ContextMenuStrip();
-            ToolStripMenuItem showItem = new ToolStripMenuItem("显示 / 隐藏");
+            ToolStripMenuItem showItem = new ToolStripMenuItem("\u663e\u793a / \u6700\u5c0f\u5316");
             showItem.Click += delegate { ToggleWindow(); };
             ToolStripMenuItem refreshItem = new ToolStripMenuItem("立即刷新");
             refreshItem.Click += delegate { RefreshSoon(); };
+            ToolStripMenuItem bandItem = new ToolStripMenuItem("\u4efb\u52a1\u680f\u6d6e\u5c42");
+            bandItem.Checked = true;
+            bandItem.CheckOnClick = true;
+            bandItem.Click += delegate
+            {
+                _bandWindow.SetPinnedVisible(bandItem.Checked);
+            };
+            ToolStripMenuItem resetBandItem = new ToolStripMenuItem("\u91cd\u7f6e\u6d6e\u5c42\u4f4d\u7f6e");
+            resetBandItem.Click += delegate
+            {
+                _bandWindow.ResetPosition();
+                bandItem.Checked = true;
+            };
             ToolStripMenuItem startupItem = new ToolStripMenuItem("随 Windows 启动");
             startupItem.Checked = StartupShortcut.IsEnabled();
             startupItem.Click += delegate
@@ -98,6 +117,8 @@ namespace CodexQuotaTray
 
             menu.Items.Add(showItem);
             menu.Items.Add(refreshItem);
+            menu.Items.Add(bandItem);
+            menu.Items.Add(resetBandItem);
             menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add(startupItem);
             menu.Items.Add(openLogItem);
@@ -106,10 +127,11 @@ namespace CodexQuotaTray
 
             _notifyIcon = new NotifyIcon();
             _notifyIcon.Text = "Codex 额度：正在读取";
-            SetTrayIcon(TrayIconFactory.Create(null, false));
+            SetStatusIcon(null, false);
             _notifyIcon.Visible = true;
             _notifyIcon.ContextMenuStrip = menu;
             _notifyIcon.MouseUp += NotifyIconMouseUp;
+            _bandWindow.ContextMenuStrip = menu;
 
             _client = new CodexRpcClient();
             _client.RateLimitsUpdated += delegate(QuotaSnapshot snapshot)
@@ -123,6 +145,7 @@ namespace CodexQuotaTray
             _timer.Start();
 
             _window.ShowNearTray();
+            _bandWindow.ShowPinned();
             RefreshSoon();
         }
 
@@ -136,9 +159,9 @@ namespace CodexQuotaTray
 
         private void ToggleWindow()
         {
-            if (_window.Visible)
+            if (_window.Visible && _window.WindowState != FormWindowState.Minimized)
             {
-                _window.Hide();
+                _window.MinimizeToTaskbar();
             }
             else
             {
@@ -158,6 +181,7 @@ namespace CodexQuotaTray
             }
 
             _window.SetRefreshing(true);
+            _bandWindow.SetRefreshing(true);
 
             ThreadPool.QueueUserWorkItem(delegate
             {
@@ -177,7 +201,11 @@ namespace CodexQuotaTray
                     {
                         _refreshing = false;
                     }
-                    SafeUi(delegate { _window.SetRefreshing(false); });
+                    SafeUi(delegate
+                    {
+                        _window.SetRefreshing(false);
+                        _bandWindow.SetRefreshing(false);
+                    });
                 }
             });
         }
@@ -192,8 +220,11 @@ namespace CodexQuotaTray
             SafeUi(delegate
             {
                 _window.SetSnapshot(snapshot);
+                _bandWindow.SetSnapshot(snapshot);
                 _notifyIcon.Text = TooltipText(snapshot);
-                SetTrayIcon(TrayIconFactory.Create(snapshot.BestRemainingPercent(), snapshot.HasAnyLimit()));
+                _window.SetTaskbarText(snapshot.ToTaskbarTitle());
+                SetQuotaIcon(snapshot);
+                _taskbar.Apply(_window.Handle, snapshot);
             });
         }
 
@@ -202,9 +233,24 @@ namespace CodexQuotaTray
             SafeUi(delegate
             {
                 _window.SetError(message);
+                _bandWindow.SetError(message);
                 _notifyIcon.Text = TrimTooltip("Codex 额度：读取失败\r\n" + message);
-                SetTrayIcon(TrayIconFactory.Create(null, false));
+                _window.SetTaskbarText("Codex quota read failed");
+                SetStatusIcon(null, false);
+                _taskbar.ApplyError(_window.Handle, message);
             });
+        }
+
+        private void SetStatusIcon(int? percent, bool active)
+        {
+            SetTrayIcon(TrayIconFactory.Create(percent, active));
+            _window.SetTaskbarIcon(TrayIconFactory.Create(percent, active));
+        }
+
+        private void SetQuotaIcon(QuotaSnapshot snapshot)
+        {
+            SetTrayIcon(TrayIconFactory.Create(snapshot));
+            _window.SetTaskbarIcon(TrayIconFactory.Create(snapshot));
         }
 
         private void SetTrayIcon(Icon icon)
@@ -269,6 +315,7 @@ namespace CodexQuotaTray
             _timer.Stop();
             _notifyIcon.Visible = false;
             _notifyIcon.Dispose();
+            _bandWindow.Dispose();
             _window.Dispose();
             _client.Dispose();
             base.ExitThreadCore();
@@ -280,6 +327,7 @@ namespace CodexQuotaTray
         private readonly QuotaDisplayControl _display;
         private readonly Button _refreshButton;
         private readonly Button _hideButton;
+        private Icon _ownedTaskbarIcon;
 
         public event EventHandler ManualRefreshRequested;
         public event EventHandler HideRequested;
@@ -287,7 +335,7 @@ namespace CodexQuotaTray
         public QuotaWindow()
         {
             Text = "Codex 额度";
-            ShowInTaskbar = false;
+            ShowInTaskbar = true;
             FormBorderStyle = FormBorderStyle.None;
             StartPosition = FormStartPosition.Manual;
             TopMost = true;
@@ -315,7 +363,7 @@ namespace CodexQuotaTray
             };
 
             _hideButton = new Button();
-            _hideButton.Text = "隐藏";
+            _hideButton.Text = "\u6700\u5c0f\u5316";
             _hideButton.Width = 58;
             _hideButton.Height = 26;
             _hideButton.FlatStyle = FlatStyle.Flat;
@@ -348,8 +396,30 @@ namespace CodexQuotaTray
         {
             Rectangle area = Screen.PrimaryScreen.WorkingArea;
             Location = new Point(area.Right - Width - 14, area.Bottom - Height - 14);
+            WindowState = FormWindowState.Normal;
             Show();
             BringToFront();
+        }
+
+        public void MinimizeToTaskbar()
+        {
+            WindowState = FormWindowState.Minimized;
+        }
+
+        public void SetTaskbarText(string value)
+        {
+            Text = string.IsNullOrEmpty(value) ? "Codex quota" : value;
+        }
+
+        public void SetTaskbarIcon(Icon icon)
+        {
+            Icon oldIcon = _ownedTaskbarIcon;
+            _ownedTaskbarIcon = icon;
+            Icon = icon;
+            if (oldIcon != null)
+            {
+                oldIcon.Dispose();
+            }
         }
 
         public void SetSnapshot(QuotaSnapshot snapshot)
@@ -375,6 +445,655 @@ namespace CodexQuotaTray
             }
             NativeMethods.ReleaseCapture();
             NativeMethods.SendMessage(Handle, 0xA1, new IntPtr(0x2), IntPtr.Zero);
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing && _ownedTaskbarIcon != null)
+            {
+                _ownedTaskbarIcon.Dispose();
+                _ownedTaskbarIcon = null;
+            }
+            base.Dispose(disposing);
+        }
+    }
+
+    internal sealed class TaskbarBandWindow : Form
+    {
+        private readonly System.Windows.Forms.Timer _positionTimer;
+        private readonly ToolTip _toolTip;
+        private QuotaSnapshot _snapshot;
+        private bool _refreshing;
+        private bool _pinnedVisible;
+        private bool _manualPosition;
+        private bool _dragging;
+        private bool _dragMoved;
+        private Point _dragCursorStart;
+        private Point _dragWindowStart;
+        private string _error;
+
+        public event EventHandler ShowMainRequested;
+        public event EventHandler ManualRefreshRequested;
+
+        public TaskbarBandWindow()
+        {
+            _snapshot = QuotaSnapshot.Empty();
+            _pinnedVisible = true;
+            Point savedLocation;
+            if (BandPositionStore.TryLoad(out savedLocation))
+            {
+                _manualPosition = true;
+                Location = savedLocation;
+            }
+
+            Text = "Codex quota band";
+            ShowInTaskbar = false;
+            FormBorderStyle = FormBorderStyle.None;
+            StartPosition = FormStartPosition.Manual;
+            TopMost = true;
+            Width = 356;
+            Height = 42;
+            BackColor = Color.FromArgb(33, 40, 49);
+            DoubleBuffered = true;
+            Cursor = Cursors.SizeAll;
+
+            _toolTip = new ToolTip();
+            _toolTip.SetToolTip(this, "Codex quota");
+
+            _positionTimer = new System.Windows.Forms.Timer();
+            _positionTimer.Interval = 2000;
+            _positionTimer.Tick += delegate
+            {
+                if (_pinnedVisible && Visible)
+                {
+                    if (_manualPosition)
+                    {
+                        ClampToNearestScreen();
+                        BringBandToTop();
+                    }
+                    else
+                    {
+                        Reposition();
+                    }
+                }
+            };
+
+            MouseDown += BandMouseDown;
+            MouseMove += BandMouseMove;
+            MouseUp += BandMouseUp;
+        }
+
+        protected override bool ShowWithoutActivation
+        {
+            get { return true; }
+        }
+
+        protected override CreateParams CreateParams
+        {
+            get
+            {
+                CreateParams cp = base.CreateParams;
+                cp.ExStyle |= 0x00000080; // WS_EX_TOOLWINDOW
+                cp.ExStyle |= 0x08000000; // WS_EX_NOACTIVATE
+                return cp;
+            }
+        }
+
+        public void ShowPinned()
+        {
+            _pinnedVisible = true;
+            _positionTimer.Start();
+            if (_manualPosition)
+            {
+                ClampToNearestScreen();
+            }
+            else
+            {
+                Reposition();
+            }
+            if (!Visible)
+            {
+                Show();
+            }
+            BringBandToTop();
+        }
+
+        public void SetPinnedVisible(bool visible)
+        {
+            _pinnedVisible = visible;
+            if (visible)
+            {
+                ShowPinned();
+            }
+            else
+            {
+                Hide();
+            }
+        }
+
+        public void ResetPosition()
+        {
+            _manualPosition = false;
+            BandPositionStore.Clear();
+            _pinnedVisible = true;
+            _positionTimer.Start();
+            Reposition();
+            if (!Visible)
+            {
+                Show();
+            }
+            BringBandToTop();
+        }
+
+        public void SetSnapshot(QuotaSnapshot snapshot)
+        {
+            _snapshot = snapshot ?? QuotaSnapshot.Empty();
+            _error = null;
+            UpdateTooltip();
+            Invalidate();
+            if (_pinnedVisible && !Visible)
+            {
+                ShowPinned();
+            }
+        }
+
+        public void SetRefreshing(bool refreshing)
+        {
+            _refreshing = refreshing;
+            Invalidate();
+        }
+
+        public void SetError(string message)
+        {
+            _error = message;
+            UpdateTooltip();
+            Invalidate();
+        }
+
+        private void BandMouseDown(object sender, MouseEventArgs e)
+        {
+            if (e.Button != MouseButtons.Left)
+            {
+                return;
+            }
+
+            if (e.Clicks >= 2)
+            {
+                EventHandler refresh = ManualRefreshRequested;
+                if (refresh != null)
+                {
+                    refresh(this, EventArgs.Empty);
+                }
+                return;
+            }
+
+            _dragging = true;
+            _dragMoved = false;
+            _dragCursorStart = Cursor.Position;
+            _dragWindowStart = Location;
+        }
+
+        private void BandMouseMove(object sender, MouseEventArgs e)
+        {
+            if (!_dragging)
+            {
+                return;
+            }
+
+            Point cursor = Cursor.Position;
+            int dx = cursor.X - _dragCursorStart.X;
+            int dy = cursor.Y - _dragCursorStart.Y;
+            if (!_dragMoved && Math.Abs(dx) + Math.Abs(dy) < 5)
+            {
+                return;
+            }
+
+            _dragMoved = true;
+            _manualPosition = true;
+            Location = new Point(_dragWindowStart.X + dx, _dragWindowStart.Y + dy);
+            ClampToNearestScreen();
+            BringBandToTop();
+        }
+
+        private void BandMouseUp(object sender, MouseEventArgs e)
+        {
+            if (e.Button != MouseButtons.Left || !_dragging)
+            {
+                return;
+            }
+
+            _dragging = false;
+
+            if (_dragMoved)
+            {
+                BandPositionStore.Save(Location);
+                return;
+            }
+
+            EventHandler show = ShowMainRequested;
+            if (show != null)
+            {
+                show(this, EventArgs.Empty);
+            }
+        }
+
+        private void Reposition()
+        {
+            Rectangle taskbar = TaskbarLocator.GetTaskbarRectangle();
+            Rectangle screen = Screen.FromRectangle(taskbar).Bounds;
+            TaskbarEdge edge = TaskbarLocator.GetEdge(taskbar, screen);
+
+            int width;
+            int height;
+            int x;
+            int y;
+
+            if (edge == TaskbarEdge.Bottom || edge == TaskbarEdge.Top)
+            {
+                width = Math.Min(336, Math.Max(260, taskbar.Width / 4));
+                height = 42;
+                x = taskbar.Right - width - 18;
+                if (x < taskbar.Left + 18)
+                {
+                    x = taskbar.Left + 18;
+                }
+
+                if (edge == TaskbarEdge.Bottom)
+                {
+                    y = taskbar.Top - height - 6;
+                    if (y < screen.Top + 8)
+                    {
+                        y = screen.Top + 8;
+                    }
+                }
+                else
+                {
+                    y = taskbar.Bottom + 6;
+                    if (y + height > screen.Bottom - 8)
+                    {
+                        y = screen.Bottom - height - 8;
+                    }
+                }
+            }
+            else
+            {
+                width = 170;
+                height = 86;
+                x = edge == TaskbarEdge.Left ? taskbar.Right + 6 : taskbar.Left - width - 6;
+                y = taskbar.Bottom - height - 18;
+                if (y < screen.Top + 20)
+                {
+                    y = screen.Top + 20;
+                }
+            }
+
+            Bounds = new Rectangle(x, y, width, height);
+            UpdateRegion();
+            BringBandToTop();
+        }
+
+        private void BringBandToTop()
+        {
+            if (!IsHandleCreated)
+            {
+                return;
+            }
+            NativeMethods.SetWindowPos(Handle, new IntPtr(-1), Left, Top, Width, Height, 0x0010 | 0x0040 | 0x0001 | 0x0002);
+        }
+
+        private void ClampToNearestScreen()
+        {
+            Rectangle screen = Screen.FromPoint(new Point(Left + Width / 2, Top + Height / 2)).WorkingArea;
+            int x = Left;
+            int y = Top;
+
+            if (x < screen.Left)
+            {
+                x = screen.Left;
+            }
+            if (y < screen.Top)
+            {
+                y = screen.Top;
+            }
+            if (x + Width > screen.Right)
+            {
+                x = screen.Right - Width;
+            }
+            if (y + Height > screen.Bottom)
+            {
+                y = screen.Bottom - Height;
+            }
+
+            if (x != Left || y != Top)
+            {
+                Location = new Point(x, y);
+            }
+        }
+
+        protected override void OnResize(EventArgs e)
+        {
+            base.OnResize(e);
+            UpdateRegion();
+        }
+
+        private void UpdateRegion()
+        {
+            if (Width <= 0 || Height <= 0)
+            {
+                return;
+            }
+
+            using (GraphicsPath path = RoundedRect(new Rectangle(0, 0, Width, Height), 8))
+            {
+                Region oldRegion = Region;
+                Region = new Region(path);
+                if (oldRegion != null)
+                {
+                    oldRegion.Dispose();
+                }
+            }
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            base.OnPaint(e);
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.Clear(Color.FromArgb(33, 40, 49));
+
+            using (GraphicsPath path = RoundedRect(new Rectangle(0, 0, Width - 1, Height - 1), 8))
+            using (Brush bg = new LinearGradientBrush(ClientRectangle, Color.FromArgb(37, 45, 55), Color.FromArgb(27, 34, 43), LinearGradientMode.Vertical))
+            using (Pen border = new Pen(Color.FromArgb(96, 108, 122), 1))
+            {
+                g.FillPath(bg, path);
+                g.DrawPath(border, path);
+            }
+
+            if (!string.IsNullOrEmpty(_error))
+            {
+                DrawError(g);
+                return;
+            }
+
+            DrawBandRow(g, "5h", _snapshot.FiveHour, 6);
+            DrawBandRow(g, "Week", _snapshot.Weekly, Height > 48 ? 46 : 24);
+
+            if (_refreshing)
+            {
+                using (Brush brush = new SolidBrush(Color.FromArgb(95, 174, 255)))
+                {
+                    g.FillEllipse(brush, Width - 13, 7, 6, 6);
+                }
+            }
+        }
+
+        private void DrawError(Graphics g)
+        {
+            using (Font font = new Font("Segoe UI", 8.5F, FontStyle.Bold, GraphicsUnit.Point))
+            using (Brush brush = new SolidBrush(Color.FromArgb(255, 209, 204)))
+            {
+                g.DrawString("Codex quota read failed", font, brush, new RectangleF(10, 10, Width - 20, Height - 20));
+            }
+        }
+
+        private void DrawBandRow(Graphics g, string label, QuotaBucket bucket, int top)
+        {
+            bool compact = Height <= 48;
+            int labelWidth = compact ? 38 : 46;
+            int percentWidth = 44;
+            int resetWidth = compact ? 50 : 76;
+            int rightPad = 9;
+            int barLeft = 9 + labelWidth;
+            int barRight = Width - rightPad - percentWidth - resetWidth - 8;
+            if (barRight < barLeft + 50)
+            {
+                barRight = barLeft + 50;
+            }
+
+            Rectangle labelRect = new Rectangle(9, top - 2, labelWidth, 16);
+            Rectangle barRect = new Rectangle(barLeft, top + 5, barRight - barLeft, 8);
+            Rectangle percentRect = new Rectangle(barRight + 7, top - 2, percentWidth, 16);
+            Rectangle resetRect = new Rectangle(percentRect.Right + 2, top - 2, resetWidth, 16);
+
+            using (Font labelFont = new Font("Segoe UI", compact ? 7F : 8F, FontStyle.Bold, GraphicsUnit.Point))
+            using (Font valueFont = new Font("Segoe UI", compact ? 7F : 8F, FontStyle.Regular, GraphicsUnit.Point))
+            using (Brush labelBrush = new SolidBrush(Color.FromArgb(236, 241, 247)))
+            using (Brush mutedBrush = new SolidBrush(Color.FromArgb(171, 181, 194)))
+            using (Brush valueBrush = new SolidBrush(Color.FromArgb(246, 249, 252)))
+            {
+                g.DrawString(label, labelFont, labelBrush, labelRect);
+                DrawSmoothBar(g, barRect, bucket != null ? bucket.RemainingPercentOrZero() : 0, bucket != null && bucket.HasValue);
+
+                string percentText = bucket != null && bucket.HasValue ? bucket.RemainingText() : "--";
+                string resetText = bucket != null && bucket.HasValue ? FormatReset(bucket) : "--";
+
+                StringFormat right = new StringFormat();
+                right.Alignment = StringAlignment.Far;
+                g.DrawString(percentText, labelFont, valueBrush, percentRect, right);
+                g.DrawString(resetText, valueFont, mutedBrush, resetRect);
+            }
+        }
+
+        private static void DrawSmoothBar(Graphics g, Rectangle rect, double remaining, bool active)
+        {
+            using (GraphicsPath shell = RoundedRect(rect, 4))
+            using (Brush empty = new SolidBrush(Color.FromArgb(71, 82, 96)))
+            {
+                g.FillPath(empty, shell);
+            }
+
+            if (!active)
+            {
+                return;
+            }
+
+            int fillWidth = (int)Math.Round(rect.Width * Math.Max(0, Math.Min(100, remaining)) / 100.0);
+            fillWidth = Math.Max(2, Math.Min(rect.Width, fillWidth));
+            Rectangle fillRect = new Rectangle(rect.Left, rect.Top, fillWidth, rect.Height);
+            using (GraphicsPath fill = RoundedRect(fillRect, 4))
+            using (Brush brush = new SolidBrush(QuotaColor(remaining)))
+            {
+                g.FillPath(brush, fill);
+            }
+        }
+
+        private static string FormatReset(QuotaBucket bucket)
+        {
+            if (bucket == null || !bucket.HasValue || bucket.ResetsAtUnix <= 0)
+            {
+                return "--";
+            }
+
+            DateTime local = DateTimeOffset.FromUnixTimeSeconds(bucket.ResetsAtUnix).LocalDateTime;
+            if ((local - DateTime.Now).TotalHours < 24)
+            {
+                return local.ToString("HH:mm", CultureInfo.CurrentCulture);
+            }
+            return local.ToString("MM-dd", CultureInfo.CurrentCulture);
+        }
+
+        private void UpdateTooltip()
+        {
+            if (!string.IsNullOrEmpty(_error))
+            {
+                _toolTip.SetToolTip(this, "Codex quota read failed: " + _error);
+                return;
+            }
+            _toolTip.SetToolTip(this, _snapshot.ToTaskbarTitle());
+        }
+
+        private static Color QuotaColor(double remaining)
+        {
+            if (remaining < 25)
+            {
+                return Color.FromArgb(220, 83, 70);
+            }
+            if (remaining < 50)
+            {
+                return Color.FromArgb(220, 158, 47);
+            }
+            return Color.FromArgb(45, 164, 111);
+        }
+
+        private static GraphicsPath RoundedRect(Rectangle rect, int radius)
+        {
+            GraphicsPath path = new GraphicsPath();
+            int diameter = radius * 2;
+            Rectangle arc = new Rectangle(rect.Location, new Size(diameter, diameter));
+            path.AddArc(arc, 180, 90);
+            arc.X = rect.Right - diameter;
+            path.AddArc(arc, 270, 90);
+            arc.Y = rect.Bottom - diameter;
+            path.AddArc(arc, 0, 90);
+            arc.X = rect.Left;
+            path.AddArc(arc, 90, 90);
+            path.CloseFigure();
+            return path;
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                _positionTimer.Stop();
+                _positionTimer.Dispose();
+                _toolTip.Dispose();
+            }
+            base.Dispose(disposing);
+        }
+    }
+
+    internal enum TaskbarEdge
+    {
+        Bottom,
+        Top,
+        Left,
+        Right
+    }
+
+    internal static class TaskbarLocator
+    {
+        public static Rectangle GetTaskbarRectangle()
+        {
+            IntPtr hwnd = NativeMethods.FindWindow("Shell_TrayWnd", null);
+            NativeMethods.RECT rect;
+            if (hwnd != IntPtr.Zero && NativeMethods.GetWindowRect(hwnd, out rect))
+            {
+                Rectangle taskbar = rect.ToRectangle();
+                if (taskbar.Width > 0 && taskbar.Height > 0)
+                {
+                    return taskbar;
+                }
+            }
+
+            Rectangle bounds = Screen.PrimaryScreen.Bounds;
+            Rectangle work = Screen.PrimaryScreen.WorkingArea;
+            if (work.Bottom < bounds.Bottom)
+            {
+                return Rectangle.FromLTRB(bounds.Left, work.Bottom, bounds.Right, bounds.Bottom);
+            }
+            if (work.Top > bounds.Top)
+            {
+                return Rectangle.FromLTRB(bounds.Left, bounds.Top, bounds.Right, work.Top);
+            }
+            if (work.Left > bounds.Left)
+            {
+                return Rectangle.FromLTRB(bounds.Left, bounds.Top, work.Left, bounds.Bottom);
+            }
+            if (work.Right < bounds.Right)
+            {
+                return Rectangle.FromLTRB(work.Right, bounds.Top, bounds.Right, bounds.Bottom);
+            }
+
+            return new Rectangle(bounds.Left, bounds.Bottom - 48, bounds.Width, 48);
+        }
+
+        public static TaskbarEdge GetEdge(Rectangle taskbar, Rectangle screen)
+        {
+            if (taskbar.Width >= taskbar.Height)
+            {
+                return taskbar.Top <= screen.Top + 2 ? TaskbarEdge.Top : TaskbarEdge.Bottom;
+            }
+            return taskbar.Left <= screen.Left + 2 ? TaskbarEdge.Left : TaskbarEdge.Right;
+        }
+    }
+
+    internal static class BandPositionStore
+    {
+        private const string KeyPath = @"Software\CodexQuotaTray";
+        private const string XValue = "BandX";
+        private const string YValue = "BandY";
+
+        public static bool TryLoad(out Point location)
+        {
+            location = Point.Empty;
+            try
+            {
+                using (Microsoft.Win32.RegistryKey key = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(KeyPath, false))
+                {
+                    if (key == null)
+                    {
+                        return false;
+                    }
+
+                    object x = key.GetValue(XValue);
+                    object y = key.GetValue(YValue);
+                    if (x == null || y == null)
+                    {
+                        return false;
+                    }
+
+                    location = new Point(Convert.ToInt32(x, CultureInfo.InvariantCulture), Convert.ToInt32(y, CultureInfo.InvariantCulture));
+                    return true;
+                }
+            }
+            catch
+            {
+                location = Point.Empty;
+                return false;
+            }
+        }
+
+        public static void Save(Point location)
+        {
+            try
+            {
+                using (Microsoft.Win32.RegistryKey key = Microsoft.Win32.Registry.CurrentUser.CreateSubKey(KeyPath))
+                {
+                    if (key == null)
+                    {
+                        return;
+                    }
+
+                    key.SetValue(XValue, location.X, Microsoft.Win32.RegistryValueKind.DWord);
+                    key.SetValue(YValue, location.Y, Microsoft.Win32.RegistryValueKind.DWord);
+                }
+            }
+            catch (Exception ex)
+            {
+                Log.Write("save band position failed: " + ex.Message);
+            }
+        }
+
+        public static void Clear()
+        {
+            try
+            {
+                using (Microsoft.Win32.RegistryKey key = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(KeyPath, true))
+                {
+                    if (key == null)
+                    {
+                        return;
+                    }
+
+                    key.DeleteValue(XValue, false);
+                    key.DeleteValue(YValue, false);
+                }
+            }
+            catch (Exception ex)
+            {
+                Log.Write("clear band position failed: " + ex.Message);
+            }
         }
     }
 
@@ -901,11 +1620,11 @@ namespace CodexQuotaTray
             string limitName = ReadString(limit, "limitName");
             string displayName = !string.IsNullOrEmpty(limitName) ? limitName : (!string.IsNullOrEmpty(limitId) ? limitId : fallbackName);
 
-            AddWindowBucket(buckets, limit, "primary", displayName);
-            AddWindowBucket(buckets, limit, "secondary", displayName);
+            AddWindowBucket(buckets, limit, "primary", displayName, limitId);
+            AddWindowBucket(buckets, limit, "secondary", displayName, limitId);
         }
 
-        private static void AddWindowBucket(List<QuotaBucket> buckets, Dictionary<string, object> limit, string key, string displayName)
+        private static void AddWindowBucket(List<QuotaBucket> buckets, Dictionary<string, object> limit, string key, string displayName, string limitId)
         {
             object windowObject;
             if (!limit.TryGetValue(key, out windowObject) || windowObject == null)
@@ -929,6 +1648,7 @@ namespace CodexQuotaTray
             QuotaBucket bucket = new QuotaBucket();
             bucket.HasValue = true;
             bucket.Name = displayName;
+            bucket.LimitId = limitId;
             bucket.Kind = key;
             bucket.UsedPercent = Clamp(ToDouble(window, "usedPercent", 0), 0, 100);
             bucket.WindowDurationMins = ToInt(window, "windowDurationMins", 0);
@@ -964,15 +1684,15 @@ namespace CodexQuotaTray
             int d = bucket.WindowDurationMins;
             if (d == 300)
             {
-                return 100;
+                return 100 + LimitPriority(bucket);
             }
             if (d >= 240 && d <= 360)
             {
-                return 80 - Math.Abs(d - 300);
+                return 80 - Math.Abs(d - 300) + LimitPriority(bucket);
             }
             if (d > 0 && d < 10080)
             {
-                return 10 - Math.Abs(d - 300) / 1000.0;
+                return 10 - Math.Abs(d - 300) / 1000.0 + LimitPriority(bucket);
             }
             return -1;
         }
@@ -982,17 +1702,34 @@ namespace CodexQuotaTray
             int d = bucket.WindowDurationMins;
             if (d == 10080)
             {
-                return 100;
+                return 100 + LimitPriority(bucket);
             }
             if (d >= 9000 && d <= 11000)
             {
-                return 80 - Math.Abs(d - 10080) / 100.0;
+                return 80 - Math.Abs(d - 10080) / 100.0 + LimitPriority(bucket);
             }
             if (d >= 7 * 24 * 60 || d >= 6 * 24 * 60)
             {
-                return 10;
+                return 10 + LimitPriority(bucket);
             }
             return -1;
+        }
+
+        private static double LimitPriority(QuotaBucket bucket)
+        {
+            if (bucket == null)
+            {
+                return 0;
+            }
+            if (string.Equals(bucket.LimitId, "codex", StringComparison.OrdinalIgnoreCase))
+            {
+                return 5;
+            }
+            if (string.Equals(bucket.Name, "codex", StringComparison.OrdinalIgnoreCase))
+            {
+                return 5;
+            }
+            return 0;
         }
 
         public bool HasAnyLimit()
@@ -1016,6 +1753,13 @@ namespace CodexQuotaTray
         public string ToLogString()
         {
             return "5h=" + FiveHour.ToTooltipLine("5小时") + "; weekly=" + Weekly.ToTooltipLine("周限额");
+        }
+
+        public string ToTaskbarTitle()
+        {
+            string fiveHour = FiveHour.HasValue ? FiveHour.RemainingText() : "--";
+            string weekly = Weekly.HasValue ? Weekly.RemainingText() : "--";
+            return "Codex 5h " + fiveHour + " | week " + weekly;
         }
 
         private static string ReadString(Dictionary<string, object> map, string key)
@@ -1076,6 +1820,7 @@ namespace CodexQuotaTray
     {
         public bool HasValue;
         public string Name;
+        public string LimitId;
         public string Kind;
         public double UsedPercent;
         public int WindowDurationMins;
@@ -1210,8 +1955,181 @@ namespace CodexQuotaTray
         }
     }
 
+    internal sealed class TaskbarProgressManager
+    {
+        private ITaskbarList3 _taskbar;
+        private bool _disabled;
+
+        public void Apply(IntPtr hwnd, QuotaSnapshot snapshot)
+        {
+            if (hwnd == IntPtr.Zero || snapshot == null || !EnsureReady())
+            {
+                return;
+            }
+
+            int? remaining = snapshot.BestRemainingPercent();
+            if (!remaining.HasValue)
+            {
+                SafeSetNoProgress(hwnd, "Codex quota unavailable");
+                return;
+            }
+
+            TBPFLAG state = TBPFLAG.TBPF_NORMAL;
+            if (remaining.Value < 25)
+            {
+                state = TBPFLAG.TBPF_ERROR;
+            }
+            else if (remaining.Value < 50)
+            {
+                state = TBPFLAG.TBPF_PAUSED;
+            }
+
+            try
+            {
+                _taskbar.SetProgressState(hwnd, state);
+                _taskbar.SetProgressValue(hwnd, (ulong)Math.Max(0, Math.Min(100, remaining.Value)), 100);
+                _taskbar.SetThumbnailTooltip(hwnd, snapshot.ToTaskbarTitle());
+            }
+            catch (Exception ex)
+            {
+                _disabled = true;
+                Log.Write("taskbar progress failed: " + ex.Message);
+            }
+        }
+
+        public void ApplyError(IntPtr hwnd, string message)
+        {
+            if (hwnd == IntPtr.Zero || !EnsureReady())
+            {
+                return;
+            }
+
+            try
+            {
+                _taskbar.SetProgressState(hwnd, TBPFLAG.TBPF_ERROR);
+                _taskbar.SetProgressValue(hwnd, 0, 100);
+                _taskbar.SetThumbnailTooltip(hwnd, "Codex quota read failed: " + message);
+            }
+            catch (Exception ex)
+            {
+                _disabled = true;
+                Log.Write("taskbar error state failed: " + ex.Message);
+            }
+        }
+
+        private void SafeSetNoProgress(IntPtr hwnd, string tooltip)
+        {
+            try
+            {
+                _taskbar.SetProgressState(hwnd, TBPFLAG.TBPF_NOPROGRESS);
+                _taskbar.SetThumbnailTooltip(hwnd, tooltip);
+            }
+            catch (Exception ex)
+            {
+                _disabled = true;
+                Log.Write("taskbar no-progress state failed: " + ex.Message);
+            }
+        }
+
+        private bool EnsureReady()
+        {
+            if (_disabled)
+            {
+                return false;
+            }
+
+            if (_taskbar != null)
+            {
+                return true;
+            }
+
+            try
+            {
+                _taskbar = (ITaskbarList3)new CTaskbarList();
+                _taskbar.HrInit();
+                return true;
+            }
+            catch (Exception ex)
+            {
+                _disabled = true;
+                Log.Write("taskbar API unavailable: " + ex.Message);
+                return false;
+            }
+        }
+    }
+
+    internal enum TBPFLAG
+    {
+        TBPF_NOPROGRESS = 0,
+        TBPF_INDETERMINATE = 1,
+        TBPF_NORMAL = 2,
+        TBPF_ERROR = 4,
+        TBPF_PAUSED = 8
+    }
+
+    [System.Runtime.InteropServices.ComImport]
+    [System.Runtime.InteropServices.Guid("56FDF344-FD6D-11d0-958A-006097C9A090")]
+    internal class CTaskbarList
+    {
+    }
+
+    [System.Runtime.InteropServices.ComImport]
+    [System.Runtime.InteropServices.InterfaceType(System.Runtime.InteropServices.ComInterfaceType.InterfaceIsIUnknown)]
+    [System.Runtime.InteropServices.Guid("EA1AFB91-9E28-4B86-90E9-9E9F8A5EEFAF")]
+    internal interface ITaskbarList3
+    {
+        void HrInit();
+        void AddTab(IntPtr hwnd);
+        void DeleteTab(IntPtr hwnd);
+        void ActivateTab(IntPtr hwnd);
+        void SetActiveAlt(IntPtr hwnd);
+        void MarkFullscreenWindow(IntPtr hwnd, [System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.Bool)] bool fFullscreen);
+        void SetProgressValue(IntPtr hwnd, ulong ullCompleted, ulong ullTotal);
+        void SetProgressState(IntPtr hwnd, TBPFLAG tbpFlags);
+        void RegisterTab(IntPtr hwndTab, IntPtr hwndMDI);
+        void UnregisterTab(IntPtr hwndTab);
+        void SetTabOrder(IntPtr hwndTab, IntPtr hwndInsertBefore);
+        void SetTabActive(IntPtr hwndTab, IntPtr hwndMDI, uint dwReserved);
+        void ThumbBarAddButtons(IntPtr hwnd, uint cButtons, IntPtr pButton);
+        void ThumbBarUpdateButtons(IntPtr hwnd, uint cButtons, IntPtr pButton);
+        void ThumbBarSetImageList(IntPtr hwnd, IntPtr himl);
+        void SetOverlayIcon(IntPtr hwnd, IntPtr hIcon, [System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.LPWStr)] string pszDescription);
+        void SetThumbnailTooltip(IntPtr hwnd, [System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.LPWStr)] string pszTip);
+        void SetThumbnailClip(IntPtr hwnd, IntPtr prcClip);
+    }
+
     internal static class TrayIconFactory
     {
+        public static Icon Create(QuotaSnapshot snapshot)
+        {
+            if (snapshot == null || !snapshot.HasAnyLimit())
+            {
+                return Create(null, false);
+            }
+
+            using (Bitmap bitmap = new Bitmap(32, 32))
+            {
+                using (Graphics g = Graphics.FromImage(bitmap))
+                {
+                    g.SmoothingMode = SmoothingMode.AntiAlias;
+                    g.Clear(Color.Transparent);
+
+                    using (GraphicsPath path = RoundedRect(new Rectangle(1, 2, 30, 28), 6))
+                    using (Brush bg = new SolidBrush(Color.FromArgb(33, 40, 49)))
+                    using (Pen border = new Pen(Color.FromArgb(241, 244, 248), 1))
+                    {
+                        g.FillPath(bg, path);
+                        g.DrawPath(border, path);
+                    }
+
+                    DrawQuotaIconRow(g, "5", snapshot.FiveHour, 7);
+                    DrawQuotaIconRow(g, "W", snapshot.Weekly, 18);
+                }
+
+                return CreateIconFromBitmap(bitmap);
+            }
+        }
+
         public static Icon Create(int? percent, bool active)
         {
             using (Bitmap bitmap = new Bitmap(32, 32))
@@ -1252,18 +2170,84 @@ namespace CodexQuotaTray
                     }
                 }
 
-                IntPtr handle = bitmap.GetHicon();
-                try
+                return CreateIconFromBitmap(bitmap);
+            }
+        }
+
+        private static void DrawQuotaIconRow(Graphics g, string label, QuotaBucket bucket, int y)
+        {
+            using (Font font = new Font("Segoe UI", 6F, FontStyle.Bold, GraphicsUnit.Point))
+            using (Brush labelBrush = new SolidBrush(Color.FromArgb(238, 242, 247)))
+            {
+                g.DrawString(label, font, labelBrush, new RectangleF(4, y - 3, 8, 9));
+            }
+
+            Rectangle shell = new Rectangle(12, y, 14, 5);
+            using (Brush empty = new SolidBrush(Color.FromArgb(81, 91, 104)))
+            {
+                g.FillRectangle(empty, shell);
+            }
+
+            if (bucket != null && bucket.HasValue)
+            {
+                double remaining = bucket.RemainingPercentOrZero();
+                int fillWidth = Math.Max(1, (int)Math.Round(shell.Width * remaining / 100.0));
+                Rectangle fill = new Rectangle(shell.Left, shell.Top, fillWidth, shell.Height);
+                using (Brush fillBrush = new SolidBrush(QuotaColor(remaining)))
                 {
-                    using (Icon icon = Icon.FromHandle(handle))
-                    {
-                        return (Icon)icon.Clone();
-                    }
+                    g.FillRectangle(fillBrush, fill);
                 }
-                finally
+            }
+
+            using (Pen outline = new Pen(Color.FromArgb(228, 233, 239), 1))
+            {
+                g.DrawRectangle(outline, shell);
+                g.DrawLine(outline, 27, y + 1, 27, y + 3);
+            }
+        }
+
+        private static Color QuotaColor(double remaining)
+        {
+            if (remaining < 25)
+            {
+                return Color.FromArgb(220, 83, 70);
+            }
+            if (remaining < 50)
+            {
+                return Color.FromArgb(220, 158, 47);
+            }
+            return Color.FromArgb(45, 164, 111);
+        }
+
+        private static GraphicsPath RoundedRect(Rectangle rect, int radius)
+        {
+            GraphicsPath path = new GraphicsPath();
+            int diameter = radius * 2;
+            Rectangle arc = new Rectangle(rect.Location, new Size(diameter, diameter));
+            path.AddArc(arc, 180, 90);
+            arc.X = rect.Right - diameter;
+            path.AddArc(arc, 270, 90);
+            arc.Y = rect.Bottom - diameter;
+            path.AddArc(arc, 0, 90);
+            arc.X = rect.Left;
+            path.AddArc(arc, 90, 90);
+            path.CloseFigure();
+            return path;
+        }
+
+        private static Icon CreateIconFromBitmap(Bitmap bitmap)
+        {
+            IntPtr handle = bitmap.GetHicon();
+            try
+            {
+                using (Icon icon = Icon.FromHandle(handle))
                 {
-                    NativeMethods.DestroyIcon(handle);
+                    return (Icon)icon.Clone();
                 }
+            }
+            finally
+            {
+                NativeMethods.DestroyIcon(handle);
             }
         }
     }
@@ -1364,7 +2348,30 @@ namespace CodexQuotaTray
         [System.Runtime.InteropServices.DllImport("user32.dll")]
         public static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, IntPtr lParam);
 
+        [System.Runtime.InteropServices.DllImport("user32.dll", CharSet = System.Runtime.InteropServices.CharSet.Auto)]
+        public static extern IntPtr FindWindow(string lpClassName, string lpWindowName);
+
+        [System.Runtime.InteropServices.DllImport("user32.dll")]
+        public static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
+
+        [System.Runtime.InteropServices.DllImport("user32.dll")]
+        public static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
+
         [System.Runtime.InteropServices.DllImport("user32.dll", SetLastError = true)]
         public static extern bool DestroyIcon(IntPtr hIcon);
+
+        [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
+        public struct RECT
+        {
+            public int Left;
+            public int Top;
+            public int Right;
+            public int Bottom;
+
+            public Rectangle ToRectangle()
+            {
+                return Rectangle.FromLTRB(Left, Top, Right, Bottom);
+            }
+        }
     }
 }

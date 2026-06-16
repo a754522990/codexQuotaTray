@@ -45,7 +45,19 @@ Run:
 .\CodexQuotaTray.exe
 ```
 
-The app shows a small always-on-top panel near the bottom right and a tray icon. Left-click the tray icon to show or hide the panel. Right-click for refresh, startup, log folder, and exit.
+The app shows a small always-on-top panel near the bottom right, a tray icon, and a normal taskbar button.
+
+The taskbar button shows the current quota in Windows-native ways:
+
+- the taskbar icon contains two mini battery bars: `5` for the 5-hour limit and `W` for the weekly limit
+- the taskbar progress bar mirrors the remaining quota
+- hovering the taskbar button shows the live panel preview
+
+Left-click the tray icon to restore or minimize the panel. Right-click for refresh, startup, log folder, and exit.
+
+The app also shows a slim floating quota band just above the Windows taskbar. It is intentionally placed above the taskbar instead of inside it, so it does not cover pinned apps, tray icons, or the clock.
+
+Drag the floating band to move it. The app remembers the custom position for the current Windows user. Use the tray menu item `任务栏浮层` to turn this band on or off, or `重置浮层位置` to return it to the automatic taskbar-adjacent position.
 
 ## Data Mapping
 
